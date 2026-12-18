@@ -8,6 +8,7 @@ import { settings, saveSettings } from './config.js';
 import { Figure, poseAt, exerciseById, EXERCISES, withGoal, GOALS, GROUPS, MUSCLE_AR, say, sayNumber, drawMuscleMap } from './coach.js';
 import { PoseCam, CAM } from './posecam.js';
 import { hubOp } from './hub.js';
+import { xrSupported, mountXR } from './fitxr.js';
 
 const arNum = n => String(n).replace(/\d/g, d => '٠١٢٣٤٥٦٧٨٩'[d]);
 const W8 = 'https://studio.c-p.workers.dev';
@@ -77,11 +78,13 @@ export function mountCoach(host, { onHealth } = {}) {
   // ---- 3D: the anatomical figure (30 fps at most; asleep when hidden)
   const r = new THREE.WebGLRenderer({ canvas: cv, antialias: true, alpha: true, powerPreference: 'low-power' });
   r.outputColorSpace = THREE.SRGBColorSpace; r.setPixelRatio(Math.min(2, devicePixelRatio || 1));
+  r.xr.enabled = true;   // Meta Quest (fitxr.js): nothing changes until a headset session starts
   const sc = new THREE.Scene();
   sc.add(new THREE.HemisphereLight(0xf2f4ff, 0x3a3440, 1.3)); const key = new THREE.DirectionalLight(0xffffff, 1.6); key.position.set(2, 4, 3); sc.add(key);
   const rim = new THREE.DirectionalLight(0x9fd4ff, 0.8); rim.position.set(-3, 2, -3); sc.add(rim);
   const floor = new THREE.Mesh(new THREE.CircleGeometry(1.4, 48), new THREE.MeshStandardMaterial({ color: 0x1b2130, roughness: 0.9 })); floor.rotation.x = -Math.PI / 2; sc.add(floor);
   const cam = new THREE.PerspectiveCamera(32, 1, 0.05, 50);
+  const rig = new THREE.Group(); rig.add(cam); sc.add(rig);   // stays at the origin on screens; walks you around in the headset
   const fig = new Figure(); sc.add(fig.root); fig.root.position.set(0, 0, 0); root.__fig = fig;
   // turn and zoom the figure: drag = orbit around it, pinch / wheel = closer, double tap = back to the default view
   const orb = { yaw: 0, pitch: 0, zoom: 1 }, ptrs = new Map(); let pinch0 = 0, zoom0 = 1, lastTap = 0;
@@ -162,12 +165,16 @@ export function mountCoach(host, { onHealth } = {}) {
     c.save(); c.setTransform(1, 0, 0, 1, 0, 0); const hit = hits.slice().reverse().find(([, p]) => c.isPointInPath(p, x, y)); c.restore();
     if (hit) { st.pick = hit[0]; say('تمارين ' + MUSCLE_AR[hit[0]]); openSheet(); }
   };
+  // the exercises for the picked muscle, else the chosen area, else all (the sheet and the headset panel)
+  function listFor() {
+    const band = settings.hasBand !== false, grp = GROUPS.find(x => x[0] === st.area);
+    let list = EXERCISES.filter(e => e.kind !== 'band' || band);
+    if (st.pick) list = list.filter(e => e.p.includes(st.pick) || e.s.includes(st.pick)).sort((a, b) => b.p.includes(st.pick) - a.p.includes(st.pick)); else if (grp) list = list.filter(grp[2]);
+    return list;
+  }
   // the exercise sheet: goals, areas, exercises
   function openSheet() {
-    const goal = settings.coachGoal || 'free', band = settings.hasBand !== false;
-    let list = EXERCISES.filter(e => e.kind !== 'band' || band);
-    const grp = GROUPS.find(x => x[0] === st.area);
-    if (st.pick) list = list.filter(e => e.p.includes(st.pick) || e.s.includes(st.pick)).sort((a, b) => b.p.includes(st.pick) - a.p.includes(st.pick)); else if (grp) list = list.filter(grp[2]);
+    const goal = settings.coachGoal || 'free', list = listFor();
     sheet.innerHTML = `<div class="chips g"></div><div class="chips a"></div><div class="ex"></div><div style="height:6px"></div><button type="button" class="x">إغلاق</button>`;
     GOALS.forEach(([k, l]) => { const b = el('button', goal === k ? 'on' : '', l); b.onclick = () => { saveSettings({ coachGoal: k === 'free' ? null : k }); choose(st.ex.id); openSheet(); }; sheet.querySelector('.g').appendChild(b); });
     [['all', st.pick ? 'كل التمارين (إلغاء ' + MUSCLE_AR[st.pick] + ')' : 'كل التمارين'], ...GROUPS].forEach(([k, l]) => { const b = el('button', (st.area || 'all') === k && !st.pick ? 'on' : '', l); b.onclick = () => { st.area = k === 'all' ? null : k; st.pick = null; openSheet(); }; sheet.querySelector('.a').appendChild(b); });
@@ -179,9 +186,15 @@ export function mountCoach(host, { onHealth } = {}) {
   let last = performance.now(), frameAt = 0, alive = true, visible = true;
   const io = new IntersectionObserver(es => { visible = es[0].isIntersecting; }); io.observe(root);
   function size() { const w = stage.clientWidth, h = stage.clientHeight; if (!w || !h) return; if (r.domElement.width !== Math.round(w * r.getPixelRatio())) r.setSize(w, h, false); cam.aspect = w / h; cam.updateProjectionMatrix(); }
+  let rafOn = true;
   function loop(now) {
     if (!alive) return;
+    if (r.xr.isPresenting) { rafOn = false; return; }   // the headset drives the frames now (vr → frame(now, true))
     requestAnimationFrame(loop);
+    frame(now, false);
+  }
+  function frame(now, xr) {
+    if (!alive) return;
     const dt = Math.min(0.1, (now - last) / 1000); last = now;
     const e = st.ex;
     if (st.state === 'count') { const left = 3 - Math.floor((now - st.countAt) / 1000); if (left !== st.left) { st.left = left; if (left > 0) say(['', 'واحد', 'اثنان', 'ثلاثة'][left], { rate: 1.1 }); else { say('ابدأ'); st.state = 'run'; st.secs = 0; } ui(); } }
@@ -198,11 +211,11 @@ export function mountCoach(host, { onHealth } = {}) {
       if (!camCounts && !e.hold && before > st.phase && (!st.sensed || now - st.sensed > 6000)) countRep();
     }
     if (st.state === 'rest') { st.restLeft -= dt; const s = Math.ceil(st.restLeft); if (s !== st.lastRest) { st.lastRest = s; if (s === 10) say('عشر ثوانٍ'); if (s <= 3 && s > 0) say(['', 'واحد', 'اثنان', 'ثلاثة'][s]); } if (st.restLeft <= 0) { st.set++; st.rep = 0; st.state = 'run'; st.phase = 0; st.secs = 0; say('المجموعة التالية'); } }
-    if (now - frameAt < 33 || !visible || document.hidden) return;   // 30 fps, asleep when hidden: cool phone
+    if (!xr && (now - frameAt < 33 || !visible || document.hidden)) return;   // 30 fps, asleep when hidden: cool phone
     frameAt = now;
     if (Math.floor(now / 250) !== st.uiTick) { st.uiTick = Math.floor(now / 250); ui(); }
-    if (!loaded) return;
-    size();
+    if (!loaded) { if (xr) { vr.update(dt, now); r.render(sc, cam); } return; }
+    if (!xr) size();
     const P = st.state === 'run' ? poseAt(e, st.phase) : st.state === 'idle' ? poseAt(e, (now / 1000 / e.tempo) % 1) : poseAt(e, 0);
     fig.apply(P);
     fig.setMuscles(e.p, e.s, st.state === 'run' ? 0.55 + 0.45 * Math.sin(Math.PI * Math.min(1, st.phase * 2)) : 0.8);
@@ -210,13 +223,35 @@ export function mountCoach(host, { onHealth } = {}) {
     // frame the figure: standing → whole body; on the floor → from the side, wider
     const lying = !!(P.lie || P.lean || (P.hips && P.hips[1] < -0.7));
     const tz = lying ? 3.9 : 4.4, ty = lying ? 0.55 : 0.95;
-    const R = Math.hypot(tz, 0.35) * (root.__zoom || 1) * orb.zoom, yw = 0.06 + orb.yaw, pt = 0.09 + orb.pitch;
-    cam.position.set(Math.sin(yw) * Math.cos(pt) * R, ty + Math.sin(pt) * R, Math.cos(yw) * Math.cos(pt) * R); cam.lookAt(0, ty, 0);
+    if (xr) vr.update(dt, now);   // in the headset you are the camera: real size, on your floor
+    else {
+      const R = Math.hypot(tz, 0.35) * (root.__zoom || 1) * orb.zoom, yw = 0.06 + orb.yaw, pt = 0.09 + orb.pitch;
+      cam.position.set(Math.sin(yw) * Math.cos(pt) * R, ty + Math.sin(pt) * R, Math.cos(yw) * Math.cos(pt) * R); cam.lookAt(0, ty, 0);
+    }
     r.render(sc, cam);
   }
   requestAnimationFrame(loop);
   ui();
-  return { destroy() { alive = false; io.disconnect(); cam2.stop(); try { speechSynthesis.cancel(); } catch {} r.dispose(); root.remove(); } };
+  // ---- Meta Quest: the same scene in the headset - the button exists only where immersive-vr does
+  let vr = null;
+  xrSupported().then(ok => {
+    if (!ok || !alive) return;
+    vr = mountXR({ r, sc, cam, rig, fig, hooks: {
+      frame: now => frame(now, true),
+      exit: () => { if (alive && !rafOn) { rafOn = true; requestAnimationFrame(loop); } ui(); },
+      state: () => ({ t: hud.querySelector('.t').textContent, m: hud.querySelector('.m').textContent, big: cnt.querySelector('b').textContent, sub: cnt.querySelector('span').textContent,
+        tip: tipEl.textContent, go: goB.textContent, pick: st.pick ? MUSCLE_AR[st.pick] : '', cur: st.ex.id, list: listFor().slice(0, 10).map(e => [e.id, e.name]) }),
+      start, next, choose: id => { choose(id); say(st.ex.name); }, clearPick: () => { st.pick = null; ui(); },
+      // a muscle picked with the ray → its best exercise, started right away
+      pickMuscle: m => {
+        st.pick = m; const ex = listFor()[0];
+        if (!ex) { say('لا تمارين لـ' + MUSCLE_AR[m]); return; }
+        choose(ex.id); say(MUSCLE_AR[m]); start();
+      },
+    } });
+    B('🥽 النظارة', '', () => vr.toggle().catch(e => { tipEl.textContent = 'تعذّر فتح النظارة: ' + (e.message || e); }));
+  });
+  return { destroy() { alive = false; vr?.destroy(); io.disconnect(); cam2.stop(); try { speechSynthesis.cancel(); } catch {} r.dispose(); root.remove(); } };
 }
 
 // ================================================================ «جسمي»
