@@ -3,16 +3,21 @@
 // and the two controllers stand in for the two tracked hands (trigger = pinch).
 import * as THREE from 'three';
 
-// shortcut: Quest/Pico browsers only (Android phones also report immersive-ar), ?xr forces it for testing
-const HEADSET = /OculusBrowser|Quest|Pico|Wolvic/i.test(navigator.userAgent) || /[?&]xr\b/.test(location.search);
+// The Quest Browser often sends a desktop User-Agent (no «Quest»), so any non-phone whose browser can open
+// an immersive session counts; phones keep the phone-in-headset view (Android phones also report immersive-ar).
+const UA = navigator.userAgent;
+const NAMED = /OculusBrowser|Quest|Pico|Wolvic/i.test(UA) || /[?&]xr\b/.test(location.search);
+const PHONE = !NAMED && /Android|iPhone|iPad|iPod/i.test(UA);
 
+// { mode } when a headset session can open, { why } on a named headset that can't (shown under the button), {} elsewhere.
 export async function xrModeFor() {
-  if (!HEADSET || !navigator.xr) return null;
+  if (PHONE) return {};
+  if (!navigator.xr) return NAMED ? { why: window.isSecureContext ? 'هذا المتصفح لا يدعم WebXR' : 'WebXR يحتاج https' } : {};
   try {
-    if (await navigator.xr.isSessionSupported('immersive-ar')) return 'immersive-ar';   // passthrough: your room behind the windows
-    if (await navigator.xr.isSessionSupported('immersive-vr')) return 'immersive-vr';
-  } catch {}
-  return null;
+    if (await navigator.xr.isSessionSupported('immersive-ar')) return { mode: 'immersive-ar' };   // passthrough: your room behind the windows
+    if (await navigator.xr.isSessionSupported('immersive-vr')) return { mode: 'immersive-vr' };
+    return NAMED ? { why: 'النظارة لم تسمح بجلسة WebXR' } : {};
+  } catch (e) { return NAMED ? { why: 'فحص WebXR فشل: ' + (e.message || e) } : {}; }
 }
 
 // Call straight from the tap: requestSession needs the user activation.

@@ -50,7 +50,7 @@ import { xrModeFor, requestXR, startXR, xrFrame } from './questxr.js';
 
 const $ = s => document.querySelector(s);
 const FIRST_RUN = 'madar.firstRun.v1';
-export const APP_VERSION = '168';
+export const APP_VERSION = '170';
 const ANDROID_APK = 'https://github.com/mazenDevloper/fit/releases/download/android-latest/Madar.apk';
 
 // a tenth of a second of silence (a valid WAV), to unlock the audio element during a real tap
@@ -849,7 +849,7 @@ class App {
   // ---------- Home screen ----------
   bindHome() {
     $('#enter').addEventListener('click', () => this.enter());
-    xrModeFor().then(m => { this.xrMode = m; if (m) $('#enter').textContent = 'ادخل إلى مدار 🥽'; });
+    xrModeFor().then(({ mode, why }) => { this.xrMode = mode; if (mode) $('#enter').textContent = 'ادخل إلى مدار 🥽'; if (why) this.showError('النظارة: ' + why); });
     // Open files straight from the Files app (no copy into the library): they appear as windows on entering.
     $('#openNow')?.addEventListener('change', async e => {
       const files = [...e.target.files]; e.target.value = '';
