@@ -392,8 +392,22 @@ export class StereoRenderer {
     this.afterRender?.();
   }
 
+  // Quest (WebXR): three draws both eyes itself; no lens pass. Passthrough shows where the room is left transparent.
+  renderXR(envMode) {
+    const r = this.renderer, cam = this.center;
+    r.setRenderTarget(this.xrRT);
+    const ar = r.xr.getSession()?.environmentBlendMode !== 'opaque';
+    r.setClearColor(0x05060a, ar && envMode !== 'immersive' ? 0 : 1);
+    r.clear(true, true, true);
+    r.render(this.scene, cam);
+    if (this.extraScene) r.render(this.extraScene, cam);
+    r.clearDepth();
+    r.render(this.overlay, cam);
+  }
+
   render(headQ, envMode) {
     const r = this.renderer;
+    if (r.xr.isPresenting) { this.renderXR(envMode); return; }
     this.head.copy(headQ);
     const ipd = settings.ipd / 1000;
     const t = this.camTan();

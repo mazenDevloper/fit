@@ -142,10 +142,10 @@ export class Interaction {
     blip('grab', settings.sounds);
   }
   reanchor() {
-    for (const o of this.pointers) if (o.drag) { const slot = this.app.hands.slots[o.i]; const rq = new THREE.Quaternion().setFromUnitVectors(FWD, o.dir); o.drag.local = o.drag.obj.getWorldPosition(new THREE.Vector3()).applyQuaternion(rq.invert()); o.drag.depth0 = slot.depth; }
+    for (const o of this.pointers) if (o.drag) { const slot = (this.app.xrSlots || this.app.hands.slots)[o.i]; const rq = new THREE.Quaternion().setFromUnitVectors(FWD, o.dir); o.drag.local = o.drag.obj.getWorldPosition(new THREE.Vector3()).applyQuaternion(rq.invert()); o.drag.depth0 = slot.depth; }
   }
   beginScale(win) {
-    const a = this.app.hands.slots[0], b = this.app.hands.slots[1];
+    const a = (this.app.xrSlots || this.app.hands.slots)[0], b = (this.app.xrSlots || this.app.hands.slots)[1];
     if (!a.active || !b.active) return;
     const pa = this.hand3d(a), pb = this.hand3d(b);
     this.scaleMode = { win, s0: win.group.scale.x, d0: Math.max(0.04, pa.distanceTo(pb)), a0: Math.atan2(pb.x - pa.x, pb.z - pa.z), r0: win.rot || 0 };
@@ -187,8 +187,8 @@ export class Interaction {
   }
   update(dt, now) {
     const Q = settings.stabilizer === false ? this.app.renderQ : this.stableQ(dt);
-    const slots = this.app.hands.slots;
-    const handsOn = settings.handsEnabled && this.app.hands.state === 'ready';
+    const slots = (this.app.xrSlots || this.app.hands.slots);
+    const handsOn = !!this.app.xrSlots || (settings.handsEnabled && this.app.hands.state === 'ready');   // Quest: the controllers are the hands
     let anyHand = false;
 
     for (let i = 0; i < 2; i++) {

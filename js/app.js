@@ -46,6 +46,7 @@ import * as BRAIN from './brain.js';
 import { HeadGestures } from './headgest.js';
 import { MemojiActor } from './memojiactor.js';
 import { Meeting } from './meeting.js';
+import { xrModeFor, requestXR, startXR, xrFrame } from './questxr.js';
 
 const $ = s => document.querySelector(s);
 const FIRST_RUN = 'madar.firstRun.v1';
@@ -848,6 +849,7 @@ class App {
   // ---------- Home screen ----------
   bindHome() {
     $('#enter').addEventListener('click', () => this.enter());
+    xrModeFor().then(m => { this.xrMode = m; if (m) $('#enter').textContent = 'ادخل إلى مدار 🥽'; });
     // Open files straight from the Files app (no copy into the library): they appear as windows on entering.
     $('#openNow')?.addEventListener('change', async e => {
       const files = [...e.target.files]; e.target.value = '';
@@ -1036,12 +1038,18 @@ class App {
   async enter() {
     if (this.active) return;
     const btn = $('#enter'); btn.disabled = true; btn.textContent = 'جاري التحضير…';
+    // Quest: open the headset session first, while the tap still counts as a user gesture.
+    const xrP = this.xrMode ? requestXR(this.xrMode).catch(e => { this.showError('تعذّر فتح النظارة: ' + (e.message || e)); return null; }) : null;
     // Everything that needs the tap's user activation happens first, synchronously where possible.
     try { audioContext()?.resume(); } catch {}
     this.media.unlock(); this.media.unlockAudio();
-    if (settings.viewMode === 'desktop') this.toggleFullscreen();
-    const motionP = this.requestMotion();
-    const camP = this.startCamera();
+    if (xrP) {
+      const session = await xrP;
+      if (!session) { btn.disabled = false; btn.textContent = 'ادخل إلى مدار 🥽'; return; }
+      await startXR(this, session);
+    } else if (settings.viewMode === 'desktop') this.toggleFullscreen();
+    const motionP = xrP ? true : this.requestMotion();   // the headset tracks your head and passes your room through itself
+    const camP = xrP ? true : this.startCamera();
     this.startVoice();
     const [motionOk, camOk] = await Promise.all([motionP, camP]);
     this.motionState = motionOk ? 'ok' : 'bad';
@@ -1076,7 +1084,8 @@ class App {
     setTimeout(() => this.sports.refresh(true), settings.sportsMode ? 500 : 6000);
     if (settings.sportsMode) setTimeout(() => this.startSportsMode(), 2500);
     this.last = performance.now();
-    this.renderer.renderer.setAnimationLoop(t => this.frame(t));
+    this.renderer.renderer.setAnimationLoop((t, f) => this.frame(t, f));
+    if (this.xr) { setTimeout(() => this.toast('وجّه اليد واضغط الزناد للنقر · اضغط مطوّلاً للقائمة', 5000), 800); return; }
     setTimeout(() => this.toast(motionOk ? 'ضع الهاتف في النظارة · الكاميرا للخارج' : 'حساسات الحركة غير مفعّلة', 4500), 300);
     if (!motionOk) setTimeout(() => this.toast('اسحب على الشاشة لتدوير المشهد', 4000), 5000);
   }
@@ -1121,6 +1130,7 @@ class App {
     try { sessionStorage.removeItem('madar.inMR'); } catch {}
     this.log('خروج من البيئة');
     this.renderer.renderer.setAnimationLoop(null);
+    if (this.xr) this.xr.session.end().catch(() => {});   // its 'end' event calls exit() again, which then returns
     this.windows.windows.forEach(w => { if (w.video) w.video.pause(); });
     this.windows.closeAll();
     // closeAll schedules an empty save; keep the real layout instead.
@@ -1358,17 +1368,21 @@ class App {
 
 
   // ---------- Frame loop ----------
-  frame(now) {
-    if (this.head.hasData) this.head.pose(settings.poseDelay, this.renderQ);
-    else this.renderQ.setFromEuler(new THREE.Euler(-this.debugPitch, -this.debugYaw, 0, 'YXZ'));
-    this.controls.applyLook(this.renderQ);
+  frame(now, xrf) {
+    const xr = !!this.xr;
+    if (xr) xrFrame(this, xrf);   // the headset gives the head pose; every frame is drawn (a skipped one flickers)
+    else {
+      if (this.head.hasData) this.head.pose(settings.poseDelay, this.renderQ);
+      else this.renderQ.setFromEuler(new THREE.Euler(-this.debugPitch, -this.debugYaw, 0, 'YXZ'));
+      this.controls.applyLook(this.renderQ);
+    }
     // Cool mode: while your head is still, draw 30 times a second instead of 60 (the GPU does half
     // the work, the iPhone stays much cooler); any head movement goes straight back to full smoothness.
     if (this.lastQ && this.lastQ.angleTo(this.renderQ) > 0.004) this.movingAt = now;
     // Smart drawing: inside a virtual room (no live camera picture to keep moving) with your head still and
     // nothing animating, the picture is identical frame after frame — draw it 10 times a second instead of 30–60.
     // Any head turn, hand, playing video, dwell countdown, island or toast brings full speed back at once.
-    if (settings.smartRender !== false && this.lastQ && this.envModeNow === 'immersive' && now - (this.movingAt || 0) > 400 && now - this.last < 100) {
+    if (!xr && settings.smartRender !== false && this.lastQ && this.envModeNow === 'immersive' && now - (this.movingAt || 0) > 400 && now - this.last < 100) {
       const g = this.interaction.pointers[2];
       const busy = (g.dwellObj && !g.dwellDone) || this.hands.slots?.some(s => s.active) || this.launcher.group.visible || this.control.group.visible || this.gallery.group.visible || this.lookUp.mesh.visible || this.notifier.mesh.visible
         || this.toastUI.mesh.visible || this.sports?.island?.mesh.visible || this.sports?.goal?.active
@@ -1376,21 +1390,21 @@ class App {
       if (!busy) return;
     }
     // Idle: 45 s without moving your head, nothing playing or animating → 6 pictures a second (any movement: full speed)
-    if (settings.idleSlow !== false && this.lastQ && now - (this.movingAt || 0) > 45000 && now - this.last < 160 && !this.hands.slots?.some(s => s.active)
+    if (!xr && settings.idleSlow !== false && this.lastQ && now - (this.movingAt || 0) > 45000 && now - this.last < 160 && !this.hands.slots?.some(s => s.active)
       && !this.windows.windows.some(w => (w.video && !w.video.paused) || w.kind === 'web' || w.kind === 'game' || w.kind === 'coach' || w.moving)) return;
     // a live picture (HDMI card, shared screen, broadcast) is drawn at full speed even in cool mode: at 30 drawings a
     // second a 50 / 60 fps picture loses frames in an uneven pattern - the stutter "every second"
     const liveVideo = this.windows.windows.some(w => w.video && !w.video.paused && w.group.visible && (w.video.srcObject || w.remote || w.live));
-    if ((settings.cool || settings.lite) && this.lastQ && !liveVideo) {
+    if (!xr && (settings.cool || settings.lite) && this.lastQ && !liveVideo) {
       if ((settings.coolMax || settings.lite || now - (this.movingAt || 0) > 250) && now - this.last < 28) return;
     }
     (this.lastQ ||= new THREE.Quaternion()).copy(this.renderQ);
     const dt = Math.min(0.1, (now - this.last) / 1000); this.last = now;
-    if (!settings.cool || (!settings.coolMax && now - (this.movingAt || 0) < 250)) this.renderer.adapt(dt);   // half-rate still frames aren't slowness
+    if (!xr && (!settings.cool || (!settings.coolMax && now - (this.movingAt || 0) < 250))) this.renderer.adapt(dt);   // half-rate still frames aren't slowness
     this.headForward.set(0, 0, -1).applyQuaternion(this.renderQ);
     const touching = this.controls.applyTouches(now);
-    if (settings.handsEnabled && !touching) this.hands.update(this.camVideo, now, (x, y) => { const [sx, sy] = this.renderer.imageToStage(x, y); return this.renderer.stageToTan(sx, sy); });
-    if (!settings.lite) this.slam.update(this.camVideo, now, this.renderQ);
+    if (!xr && settings.handsEnabled && !touching) this.hands.update(this.camVideo, now, (x, y) => { const [sx, sy] = this.renderer.imageToStage(x, y); return this.renderer.stageToTan(sx, sy); });
+    if (!xr && !settings.lite) this.slam.update(this.camVideo, now, this.renderQ);
     if (settings.viewMode === 'desktop' && settings.eyeTrack) this.gaze.update(this.camVideo, now);
     this.controls.update(dt);
     this.headGest?.update(now);
